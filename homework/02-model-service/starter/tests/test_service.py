@@ -147,3 +147,43 @@ def test_http_prediction(http, tokens):
 def test_http_invalid_image(http, text):
     client, _ = http
     assert client.post("/predict", json={"image_base64": text}).status_code == 422
+
+
+def _encoded_image(size, fmt):
+    from io import BytesIO
+
+    from PIL import Image
+
+    out = BytesIO()
+    Image.new("RGB", size, color=(200, 120, 40)).save(out, format=fmt)
+    return out.getvalue()
+
+
+def test_http_accepts_exact_pixel_limit(http):
+    """Картинка ровно 1024×1024 это максимум, её нужно принять.
+
+    Тест упадёт, если лимит проверяется через >= вместо > или байты портятся при декодировании base64.
+    """
+    client, runner = http
+    image = _encoded_image((1024, 1024), "PNG")
+    reply = client.post("/predict", json={"image_base64": base64.b64encode(image).decode()})
+    assert reply.status_code == 200
+    assert runner.last_request.image == image
+    assert runner.last_request.max_new_tokens is None
+    assert reply.json()["image_sha256"] == hashlib.sha256(image).hexdigest()
+
+
+def test_rpc_rejects_valid_gif(rpc):
+    """GIF это нормальная картинка, но не JPEG и не PNG, поэтому её нужно отклонить.
+
+    Тест упадёт, если обработчик не проверяет формат или отдаёт другой код ошибки.
+    """
+    import predict_pb2
+
+    stub, runner = rpc
+    image = _encoded_image((16, 16), "GIF")
+    with pytest.raises(grpc.RpcError) as caught:
+        stub.Predict(predict_pb2.CaptionRequest(image=image, max_new_tokens=8), timeout=5)
+    assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert "JPEG" in caught.value.details()
+    assert not hasattr(runner, "last_request")
